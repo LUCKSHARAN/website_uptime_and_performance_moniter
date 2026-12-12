@@ -1,0 +1,3 @@
+Python self-tests passed. JavaScript syntax passed. HTTP API CRUD and served frontend checks passed. Browser automation blocked by environment policy; external network not tested.
+
+Upgrade tests: built-in self-test passed; JavaScript syntax check passed; repeated manual checks with mocked HTTP and restart initialization passed on temporary database; original database integrity passed. Live network and browser interaction not tested here.
