@@ -1,1 +1,0 @@
-Python self-tests passed. JavaScript syntax passed. HTTP API CRUD and served frontend checks passed. Browser automation blocked by environment policy; external network not tested.
