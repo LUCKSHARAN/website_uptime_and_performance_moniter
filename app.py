@@ -1,3 +1,4 @@
+import os, base64, hmac
 """Website uptime monitor. Python 3.10+, no external dependencies.
 Run: python app.py; open http://127.0.0.1:8766
 Test: python app.py --test
@@ -5,21 +6,34 @@ SQLite is created automatically. Keep the process running for live monitoring.
 """
 import csv, io, json, sqlite3, time, threading, statistics, socket, ssl, ipaddress, http.client, sys, math
 from pathlib import Path
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit, urljoin, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
 DB = Path(__file__).with_name('monitor.sqlite3')
 SITES = [('Google', 'www.google.com'), ('Wikipedia', 'www.wikipedia.org'), ('GitHub', 'github.com'), ('Stack Overflow', 'stackoverflow.com'), ('Microsoft', 'www.microsoft.com'), ('Apple', 'www.apple.com'), ('Amazon', 'www.amazon.com'), ('Reddit', 'www.reddit.com'), ('BBC', 'www.bbc.com'), ('NASA', 'www.nasa.gov'), ('Python', 'www.python.org'), ('W3Schools', 'www.w3schools.com'), ('Cloudflare', 'www.cloudflare.com'), ('Mozilla', 'www.mozilla.org'), ('ISRO', 'www.isro.gov.in')]
+CLOUD = 'PORT' in os.environ
+ADMIN_USER = os.environ.get('ADMIN_USER', 'admin')
+ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '')
+PUBLIC_ORIGIN = os.environ.get('PUBLIC_ORIGIN', os.environ.get('RENDER_EXTERNAL_URL', '')).rstrip('/')
 LOCK = threading.Lock()
 STOP = threading.Event()
 
 # Open a connection to the SQLite database.
+@contextmanager
 def db():
     c = sqlite3.connect(DB, timeout=30)
-    c.row_factory = sqlite3.Row
-    c.execute('PRAGMA foreign_keys=ON')
-    return c
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute('PRAGMA foreign_keys=ON')
+        yield c
+        c.commit()
+    except BaseException:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 
 # Create tables and insert default public websites.
 def init():
@@ -167,6 +181,21 @@ FRONTEND = Path(__file__).resolve().parent / 'frontend'
 
 class Handler(BaseHTTPRequestHandler):
 
+    def authorized(self):
+        if not CLOUD:
+            return True
+        expected = 'Basic ' + base64.b64encode(
+            (ADMIN_USER + ':' + ADMIN_PASSWORD).encode()
+        ).decode()
+        supplied = self.headers.get('Authorization', '')
+        if hmac.compare_digest(supplied.encode(), expected.encode()):
+            return True
+        self.send_response(401)
+        self.send_header('WWW-Authenticate', 'Basic realm="Website Monitor"')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+        return False
+
     def send(self, body, kind='application/json', code=200, filename=None):
         if isinstance(body, str):
             body = body.encode()
@@ -184,6 +213,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send(json.dumps(obj), 'application/json', code)
 
     def do_GET(self):
+        if self.path == '/api/health':
+            self.j({'status': 'ok'})
+            return
+        if not self.authorized():
+            return
         try:
             p = urlsplit(self.path)
             q = parse_qs(p.query)
@@ -235,11 +269,16 @@ class Handler(BaseHTTPRequestHandler):
             self.j({'error': str(e) or 'Invalid request'}, 400)
 
     def do_POST(self):
+        if not self.authorized():
+            return
+        if CLOUD and self.headers.get('Origin') != PUBLIC_ORIGIN:
+            self.j({'error': 'Invalid origin'}, 403)
+            return
         try:
             if self.path != '/api/action':
                 self.j({'error': 'Not found'}, 404)
                 return
-            if self.headers.get('Origin') not in (None, 'http://127.0.0.1:8765', 'http://localhost:8765', 'http://127.0.0.1:8766', 'http://localhost:8766'):
+            if not CLOUD and self.headers.get('Origin') not in (None, 'http://127.0.0.1:8765', 'http://localhost:8765', 'http://127.0.0.1:8766', 'http://localhost:8766'):
                 raise ValueError('Invalid origin')
             n = int(self.headers.get('Content-Length', '0'))
             assert 0 < n <= 10000
@@ -318,10 +357,15 @@ if __name__ == '__main__':
     if '--test' in sys.argv:
         selftest()
     else:
+        if CLOUD and (len(ADMIN_PASSWORD) < 12 or not PUBLIC_ORIGIN.startswith('https://')):
+            raise SystemExit('Configure ADMIN_PASSWORD and HTTPS PUBLIC_ORIGIN')
         init()
-        server = ThreadingHTTPServer(('127.0.0.1', 8766), Handler)
+        port = int(os.environ.get('PORT', '8766'))
+        host = '0.0.0.0' if CLOUD else '127.0.0.1'
+        server = ThreadingHTTPServer((host, port), Handler)
+        print(f'Server running on {host}:{port}', flush=True)
         threading.Thread(target=scheduler, daemon=True).start()
-        print('Open http://127.0.0.1:8766 — Ctrl+C to stop')
+        # print('Open http://127.0.0.1:8766 — Ctrl+C to stop')
         try:
             server.serve_forever()
         except KeyboardInterrupt:
