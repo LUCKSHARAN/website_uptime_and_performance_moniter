@@ -1,4 +1,4 @@
-# Beginner study guide
+# LatencyLens – Beginner study guide
 
 ## Abstract
 This project checks public websites regularly and records whether they respond, their HTTP status codes and their response times. A dashboard displays the stored results and helps identify slow websites and outages.

@@ -1,12 +1,12 @@
-import os, base64, hmac
-"""Website uptime monitor. Python 3.10+, no external dependencies.
+"""LatencyLens – Website Uptime and Performance Monitor. Python 3.10+, no external dependencies.
 Run: python app.py; open http://127.0.0.1:8766
 Test: python app.py --test
 SQLite is created automatically. Keep the process running for live monitoring.
 """
+import os, base64, hmac
 import csv, io, json, sqlite3, time, threading, statistics, socket, ssl, ipaddress, http.client, sys, math
-from pathlib import Path
 from contextlib import contextmanager
+from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit, urljoin, parse_qs
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +17,8 @@ CLOUD = 'PORT' in os.environ
 ADMIN_USER = os.environ.get('ADMIN_USER', 'admin')
 ADMIN_PASSWORD = os.environ.get('ADMIN_PASSWORD', '')
 PUBLIC_ORIGIN = os.environ.get('PUBLIC_ORIGIN', os.environ.get('RENDER_EXTERNAL_URL', '')).rstrip('/')
+MANUAL_LOCK = threading.Lock()
+LAST_MANUAL = 0.0
 LOCK = threading.Lock()
 STOP = threading.Event()
 
@@ -184,17 +186,17 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         if not CLOUD:
             return True
-        expected = 'Basic ' + base64.b64encode(
-            (ADMIN_USER + ':' + ADMIN_PASSWORD).encode()
-        ).decode()
+        expected = 'Basic ' + base64.b64encode((ADMIN_USER + ':' + ADMIN_PASSWORD).encode()).decode()
         supplied = self.headers.get('Authorization', '')
         if hmac.compare_digest(supplied.encode(), expected.encode()):
             return True
         self.send_response(401)
-        self.send_header('WWW-Authenticate', 'Basic realm="Website Monitor"')
+        self.send_header('WWW-Authenticate', 'Basic realm="LatencyLens"')
+        self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', '0')
         self.end_headers()
         return False
+
 
     def send(self, body, kind='application/json', code=200, filename=None):
         if isinstance(body, str):
@@ -213,8 +215,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send(json.dumps(obj), 'application/json', code)
 
     def do_GET(self):
-        if self.path == '/api/health':
-            self.j({'status': 'ok'})
+        if self.path == "/api/health":
+            self.j({"status": "ok"})
             return
         if not self.authorized():
             return
@@ -269,16 +271,14 @@ class Handler(BaseHTTPRequestHandler):
             self.j({'error': str(e) or 'Invalid request'}, 400)
 
     def do_POST(self):
+        global LAST_MANUAL
         if not self.authorized():
-            return
-        if CLOUD and self.headers.get('Origin') != PUBLIC_ORIGIN:
-            self.j({'error': 'Invalid origin'}, 403)
             return
         try:
             if self.path != '/api/action':
                 self.j({'error': 'Not found'}, 404)
                 return
-            if not CLOUD and self.headers.get('Origin') not in (None, 'http://127.0.0.1:8765', 'http://localhost:8765', 'http://127.0.0.1:8766', 'http://localhost:8766'):
+            if self.headers.get('Origin') not in ((PUBLIC_ORIGIN,) if CLOUD else (None, 'http://127.0.0.1:8765', 'http://localhost:8765', 'http://127.0.0.1:8766', 'http://localhost:8766')):
                 raise ValueError('Invalid origin')
             n = int(self.headers.get('Content-Length', '0'))
             assert 0 < n <= 10000
@@ -288,6 +288,13 @@ class Handler(BaseHTTPRequestHandler):
             assert mode == 'live'
             sid = j.get('id')
             if a == 'check':
+                if CLOUD:
+                    with MANUAL_LOCK:
+                        now = time.monotonic()
+                        if LOCK.locked() or (LAST_MANUAL and now - LAST_MANUAL < 10):
+                            self.j({'error': 'Monitoring busy or rate limited; try again shortly'}, 429)
+                            return
+                        LAST_MANUAL = now
                 count = check(sid, manual=True)
                 self.j({'ok': True, 'count': count})
                 return
@@ -358,14 +365,13 @@ if __name__ == '__main__':
         selftest()
     else:
         if CLOUD and (len(ADMIN_PASSWORD) < 12 or not PUBLIC_ORIGIN.startswith('https://')):
-            raise SystemExit('Configure ADMIN_PASSWORD and HTTPS PUBLIC_ORIGIN')
+            raise SystemExit('Set ADMIN_PASSWORD (at least 12 characters) and PUBLIC_ORIGIN or RENDER_EXTERNAL_URL (HTTPS).')
         init()
         port = int(os.environ.get('PORT', '8766'))
         host = '0.0.0.0' if CLOUD else '127.0.0.1'
         server = ThreadingHTTPServer((host, port), Handler)
-        print(f'Server running on {host}:{port}', flush=True)
         threading.Thread(target=scheduler, daemon=True).start()
-        # print('Open http://127.0.0.1:8766 — Ctrl+C to stop')
+        print(f'LatencyLens server running on {host}:{port}', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
